@@ -157,6 +157,8 @@ const PARCEL_COLOR_VIEWS = {
     description: "Parcels are drawn in one color with no highlights.",
   },
 };
+// Land value per acre (parcel shape POLYACRES) is turned off because loading acreage is heavy on slower computers. Set to true, and restore the "land-value-per-acre" option in index.html, to bring it back.
+const LAND_VALUE_PER_ACRE_ENABLED = false;
 const UNDERUTILIZED_COLORS = { color: "#e56b2f", fillColor: "#f4a261" };
 // Bill change and underutilized views: parcels whose accounts all keep their current rate under the
 // Advanced "Where split rates apply" setting.
@@ -1325,7 +1327,7 @@ function shapeCandidates(shapes) {
       };
     })
     .sort((a, b) => a.area - b.area);
-  assignNetAcres(candidates);
+  if (LAND_VALUE_PER_ACRE_ENABLED) assignNetAcres(candidates);
   return candidates;
 }
 
@@ -1561,7 +1563,7 @@ async function loadShapes(spatialFilter, signal, maxAllowableOffset = 0) {
   return queryAllGeojson(PARCEL_LAYER_URL, {
     where: PARCEL_SHAPE_WHERE,
     ...spatialFilter,
-    outFields: "OBJECTID,POLYACRES",
+    outFields: LAND_VALUE_PER_ACRE_ENABLED ? "OBJECTID,POLYACRES" : "OBJECTID",
     returnGeometry: "true",
     outSR: "4326",
     ...(maxAllowableOffset > 0 && {
@@ -2921,9 +2923,9 @@ Columns:
 - NFMLNDVL: land assessment; blank values are exported as 0.
 - NFMIMPVL: improvement assessment; blank values are exported as 0.
 - NFMTTLVL: total assessment.
-- PARCEL_POLYGON_ACRES: GIS acreage (POLYACRES) of the parcel shape that carries this account ID in the Maryland iMAP parcel boundaries layer. Blank when no shape carries the account ID, as for most condominium units.
+${LAND_VALUE_PER_ACRE_ENABLED ? `- PARCEL_POLYGON_ACRES: GIS acreage (POLYACRES) of the parcel shape that carries this account ID in the Maryland iMAP parcel boundaries layer. Blank when no shape carries the account ID, as for most condominium units.
 - LAND_VALUE_PER_ACRE: NFMLNDVL / PARCEL_POLYGON_ACRES, rounded to the dollar. On the map, a shape that holds several accounts is colored by their combined land value instead, so the two can differ. Farm, marsh, and managed forest land is assessed at agricultural use value, so its values are not comparable with other land.
-- JURSCODE, TOWNCODE, DESCTOWN: source jurisdiction attributes.
+` : ""}- JURSCODE, TOWNCODE, DESCTOWN: source jurisdiction attributes.
 - COUNTY: county from JURSCODE.
 - TAX_MUNICIPALITY: municipality whose rate differs from the county rate; blank for the rest of the county.
 - LEGISLATIVE_DISTRICT: Maryland General Assembly district containing the account point.
@@ -2949,8 +2951,8 @@ MAP COLORS
 "Color parcels by" colors parcel shapes at zoom ${VECTOR_MIN_ZOOM} and closer. Each shape holds the account points that fall inside it (the smallest shape when shapes overlap).
 - Bill change (default): blue when the shape's combined hypothetical bill is lower than its current bill, red when higher, gray when unchanged. When the Advanced "Where split rates apply" setting is not Everywhere, shapes whose accounts all keep their current rate have a dashed gray outline.
 - Underutilized parcels: orange when at least one account matches the selected underutilized definition, tan otherwise. When the Advanced setting is not Everywhere, shapes whose accounts all keep their current rate have a dashed outline (orange if underutilized).
-- Land value per acre: the combined land assessment (NFMLNDVL) of the shape's accounts divided by the shape's GIS acreage (POLYACRES), less the acreage of any shapes directly inside it. Colors are ${LAND_VALUE_PER_ACRE.classCount} percentile groups computed by the server over every parcel shape in the selection, using each shape's own account land value and POLYACRES, so they do not change while panning. Farm, marsh, and managed forest land (the same rule as the Advanced exclusion: land use ${AGRICULTURAL_LAND_USES.join(" or ")}, or an FCMACODE value) is shown in its own color and left out of the percentiles because it is assessed at agricultural use value. Shapes without acreage have a dashed outline and no fill.
-- No coloring: every shape is tan.
+${LAND_VALUE_PER_ACRE_ENABLED ? `- Land value per acre: the combined land assessment (NFMLNDVL) of the shape's accounts divided by the shape's GIS acreage (POLYACRES), less the acreage of any shapes directly inside it. Colors are ${LAND_VALUE_PER_ACRE.classCount} percentile groups computed by the server over every parcel shape in the selection, using each shape's own account land value and POLYACRES, so they do not change while panning. Farm, marsh, and managed forest land (the same rule as the Advanced exclusion: land use ${AGRICULTURAL_LAND_USES.join(" or ")}, or an FCMACODE value) is shown in its own color and left out of the percentiles because it is assessed at agricultural use value. Shapes without acreage have a dashed outline and no fill.
+` : ""}- No coloring: every shape is tan.
 
 Source: Maryland iMAP parcel points: ${PARCEL_POINTS_LAYER_URL}. Accessed ${accessed}.
 Parcel shapes and GIS acreage: Maryland iMAP parcel boundaries: ${PARCEL_LAYER_URL}.
@@ -3240,14 +3242,15 @@ async function detailedParcelCsv(signal) {
   const [urbanFeatures, districts, polygonAcresByAccount] = await Promise.all([
     ensureUrbanFeatures(),
     loadParcelDistricts(counties, signal),
-    loadPolygonAcresByAccount(selectedGeography, signal),
+    LAND_VALUE_PER_ACRE_ENABLED ? loadPolygonAcresByAccount(selectedGeography, signal) : new Map(),
   ]);
   const meanSfhLandRatio = latestTaxSummary?.meanSfhLandRatio ?? null;
   const medianSfhLandRatio = latestTaxSummary?.medianSfhLandRatio ?? null;
   const headers = [
     "ACCTID", "ADDRESS", "STRTNUM", "STRTDIR", "STRTNAM", "STRTTYP", "STRTSFX", "STRTUNT",
     "CITY", "ZIPCODE", "DESCLU", "LU", "DESCBLDG", "PROPERTY_TYPE", "ACRES", "SQFTSTRC", "YEARBLT",
-    "NFMLNDVL", "NFMIMPVL", "NFMTTLVL", "PARCEL_POLYGON_ACRES", "LAND_VALUE_PER_ACRE",
+    "NFMLNDVL", "NFMIMPVL", "NFMTTLVL",
+    ...(LAND_VALUE_PER_ACRE_ENABLED ? ["PARCEL_POLYGON_ACRES", "LAND_VALUE_PER_ACRE"] : []),
     "ZONING", "BLDG_UNITS", "OOI", "OWNER_OCCUPANCY",
     "JURSCODE", "TOWNCODE", "DESCTOWN", "COUNTY", "TAX_MUNICIPALITY",
     "LEGISLATIVE_DISTRICT", "CONGRESSIONAL_DISTRICT", "COUNTY_COUNCIL_DISTRICT",
@@ -3292,7 +3295,7 @@ async function detailedParcelCsv(signal) {
       properties.STRTNAM, properties.STRTTYP, properties.STRTSFX, properties.STRTUNT, properties.CITY, properties.ZIPCODE,
       properties.DESCLU, properties.LU, properties.DESCBLDG, propertyTypeFor(properties).label,
       properties.ACRES, properties.SQFTSTRC, properties.YEARBLT, land, improvement, total,
-      polygonAcres ?? "", landValuePerAcre,
+      ...(LAND_VALUE_PER_ACRE_ENABLED ? [polygonAcres ?? "", landValuePerAcre] : []),
       properties.ZONING, properties.BLDG_UNITS, properties.OOI, occupancyGroupFor(properties.OOI).label,
       properties.JURSCODE, properties.TOWNCODE, properties.DESCTOWN, details.county, details.municipality ?? "",
       findDistrict(districts.legislative, center), findDistrict(districts.congressional, center),
@@ -3442,7 +3445,7 @@ function shapePopupRows(accounts, shape) {
 }
 
 function stackedPopupMarkup(accounts, shape = null) {
-  const shapeRows = shapePopupRows(accounts, shape);
+  const shapeRows = LAND_VALUE_PER_ACRE_ENABLED ? shapePopupRows(accounts, shape) : "";
   if (accounts.length === 1) return popupMarkup(accounts[0], shapeRows);
   const sorted = [...accounts].sort((a, b) =>
     String(a.ADDRESS || "").localeCompare(String(b.ADDRESS || ""), undefined, { numeric: true })
