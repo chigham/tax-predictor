@@ -1441,6 +1441,15 @@ h2 {
   line-height: 1.4;
 }
 
+.scenario-hint--warning {
+  margin-top: 8px;
+  padding: 7px 8px;
+  border-left: 2px solid var(--gold);
+  border-radius: 0 5px 5px 0;
+  background: #fbf3e3;
+  color: #705517;
+}
+
 .scenario-button {
   margin-left: auto;
   padding: 5px 10px;

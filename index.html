@@ -233,13 +233,16 @@
             <summary>Advanced <span id="advanced-settings-state" class="advanced-settings__state"></span></summary>
             <label class="scenario-field">
               <span>Where split rates apply</span>
-              <select id="coverage-select" aria-describedby="coverage-note">
+              <select id="coverage-select" aria-describedby="coverage-note coverage-rate-warning">
                 <option value="all" selected>Everywhere (default)</option>
                 <option value="urban">Only within urban areas</option>
                 <option value="exclude-farm-forest">Exclude farm, marsh, and managed forest land</option>
               </select>
             </label>
             <p id="coverage-note" class="scenario-hint"></p>
+            <p id="coverage-rate-warning" class="scenario-hint scenario-hint--warning" role="note">
+              Changing coverage does not adjust existing rates. Click Apply to rebalance rates for the covered accounts; excluded accounts keep their current rate.
+            </p>
           </details>
         </form>
         <section id="tax-download-controls" class="tax-download-controls" hidden aria-labelledby="tax-download-heading">
