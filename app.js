@@ -9,6 +9,8 @@ const VECTOR_TILE_MAX_ZOOM = 18;
 const VECTOR_TILE_CONCURRENCY = 3;
 // Memory budget for drawn parcels: account points plus parcel shapes. Tiles past it are skipped until the user zooms in.
 const MAX_VECTOR_FEATURES = 40000;
+// Map shapes are simplified by this many screen pixels at the tile's zoom, to save memory.
+const SHAPE_SIMPLIFICATION_PIXELS = 1;
 const MAX_PARCELS_PER_REQUEST = 1000;
 const PARCEL_OUT_FIELDS =
   "OBJECTID,ACCTID,ADDRESS,STRTNUM,STRTDIR,STRTNAM,STRTTYP,STRTSFX,STRTUNT,CITY,ZIPCODE,DESCLU,LU,ACRES,SQFTSTRC,YEARBLT,NFMTTLVL,NFMLNDVL,NFMIMPVL,ZONING,BLDG_UNITS,OOI,JURSCODE,TOWNCODE,DESCTOWN,DESCBLDG,FCMACODE";
@@ -1551,10 +1553,10 @@ async function loadAnalysisPoints(geography, spatialFilter, signal, outFields = 
   return pointFeatures.filter((feature) => contains(feature.geometry.coordinates));
 }
 
-// Half a screen pixel at `zoom`, in degrees.
+// SHAPE_SIMPLIFICATION_PIXELS screen pixels at `zoom`, in degrees.
 function shapeSimplificationOffset(zoom, latitude) {
   const degreesPerPixel = 360 / (256 * 2 ** zoom);
-  return (degreesPerPixel * Math.cos((latitude * Math.PI) / 180)) / 2;
+  return degreesPerPixel * Math.cos((latitude * Math.PI) / 180) * SHAPE_SIMPLIFICATION_PIXELS;
 }
 
 async function loadShapes(spatialFilter, signal, maxAllowableOffset = 0, maxFeatures = undefined) {
