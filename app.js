@@ -4,9 +4,17 @@ const PARCEL_MAP_SERVICE_URL = PARCEL_LAYER_URL.replace(/\/0$/, "");
 const STATE_CENTER = [39.2, -76.7];
 const STATE_ZOOM = 8;
 const VECTOR_MIN_ZOOM = 15;
+// Map parcels load in web map tiles at the map zoom, from VECTOR_MIN_ZOOM up to this zoom.
+const VECTOR_TILE_MAX_ZOOM = 18;
+const VECTOR_TILE_CONCURRENCY = 3;
+// Memory budget for drawn parcels: account points plus parcel shapes. Tiles past it are skipped until the user zooms in.
+const MAX_VECTOR_FEATURES = 40000;
 const MAX_PARCELS_PER_REQUEST = 1000;
 const PARCEL_OUT_FIELDS =
   "OBJECTID,ACCTID,ADDRESS,STRTNUM,STRTDIR,STRTNAM,STRTTYP,STRTSFX,STRTUNT,CITY,ZIPCODE,DESCLU,LU,ACRES,SQFTSTRC,YEARBLT,NFMTTLVL,NFMLNDVL,NFMIMPVL,ZONING,BLDG_UNITS,OOI,JURSCODE,TOWNCODE,DESCTOWN,DESCBLDG,FCMACODE";
+// Fields needed to color map parcels. Popups load PARCEL_OUT_FIELDS by OBJECTID when clicked.
+const PARCEL_MAP_FIELDS =
+  "OBJECTID,ACCTID,LU,NFMTTLVL,NFMLNDVL,NFMIMPVL,SQFTSTRC,DESCBLDG,FCMACODE,JURSCODE,TOWNCODE,DESCTOWN";
 const PARCEL_POINTS_LAYER_URL =
   "https://mdgeodata.md.gov/imap/rest/services/PlanningCadastre/MD_PropertyData/MapServer/0";
 // Shapes carry only one account's attributes, so they are not filtered by value, exemption, or town.
@@ -640,7 +648,14 @@ function updateMapLegend() {
   if (mapLegend.hidden) return;
   const view = elements.parcelColorSelect.value;
   const { title, items, note } = mapLegendContent(view);
-  const notes = [note, map.getZoom() < VECTOR_MIN_ZOOM ? `Zoom to ${VECTOR_MIN_ZOOM}+ to color parcels` : null].filter(Boolean);
+  const vectorZoom = map.getZoom() >= VECTOR_MIN_ZOOM;
+  const tileStatus = vectorZoom ? parcelLayer?.tileStatus?.() : null;
+  const notes = [
+    note,
+    vectorZoom ? null : `Zoom to ${VECTOR_MIN_ZOOM}+ to color parcels`,
+    tileStatus?.remaining ? `Loading parcels: ${tileStatus.remaining} map tile${tileStatus.remaining === 1 ? "" : "s"} left` : null,
+    tileStatus?.truncated ? "Too many parcels to draw at this zoom. Zoom in to see the rest." : null,
+  ].filter(Boolean);
   mapLegend.setAttribute("aria-label", `Map legend: ${title}`);
   mapLegend.innerHTML = `<span class="map-legend-title">${escapeHtml(title)}</span>${items.map(legendItemMarkup).join("")}${notes
     .map((text) => `<span class="map-legend-note">${escapeHtml(text)}</span>`).join("")}`;
@@ -792,16 +807,6 @@ function initializeTaxTool() {
   clearParcelResults();
   setStatus("Choose a geography to load tax analysis results.");
   updateMapStatus("Choose a geography to load parcels");
-}
-
-function getMapExtent() {
-  const bounds = map.getBounds();
-  return {
-    xmin: bounds.getWest(),
-    ymin: bounds.getSouth(),
-    xmax: bounds.getEast(),
-    ymax: bounds.getNorth(),
-  };
 }
 
 function formatGeographyName(feature = selectedGeography) {
@@ -1354,6 +1359,7 @@ function assignNetAcres(candidates) {
         && parent.contains(center)
       ) {
         parent.nestedAcres += childAcres;
+        child.parent = parent;
         return;
       }
     }
@@ -1528,24 +1534,14 @@ async function queryAllGeojson(layerUrl, params, signal, pageSize, maxFeatures =
   return features;
 }
 
-function viewEnvelopeFilter() {
-  const extent = getMapExtent();
-  return {
-    geometry: `${extent.xmin},${extent.ymin},${extent.xmax},${extent.ymax}`,
-    geometryType: "esriGeometryEnvelope",
-    inSR: "4326",
-    spatialRel: "esriSpatialRelIntersects",
-  };
-}
-
-async function loadAnalysisPoints(geography, spatialFilter, signal) {
+async function loadAnalysisPoints(geography, spatialFilter, signal, outFields = PARCEL_OUT_FIELDS, maxFeatures = undefined) {
   const features = await queryAllGeojson(PARCEL_POINTS_LAYER_URL, {
     where: parcelWhere(geography),
     ...spatialFilter,
-    outFields: PARCEL_OUT_FIELDS,
+    outFields,
     returnGeometry: "true",
     outSR: "4326",
-  }, signal, 2000);
+  }, signal, 2000, maxFeatures);
   const pointFeatures = features.filter((feature) => feature.geometry?.type === "Point");
   pointFeatures.forEach((feature) => {
     if (feature.properties) accountPoints.set(feature.properties, feature.geometry.coordinates);
@@ -1555,11 +1551,13 @@ async function loadAnalysisPoints(geography, spatialFilter, signal) {
   return pointFeatures.filter((feature) => contains(feature.geometry.coordinates));
 }
 
-function shapeSimplificationOffset() {
-  const degreesPerPixel = 360 / (256 * 2 ** map.getZoom());
-  return (degreesPerPixel * Math.cos((map.getCenter().lat * Math.PI) / 180)) / 2;
+// Half a screen pixel at `zoom`, in degrees.
+function shapeSimplificationOffset(zoom, latitude) {
+  const degreesPerPixel = 360 / (256 * 2 ** zoom);
+  return (degreesPerPixel * Math.cos((latitude * Math.PI) / 180)) / 2;
 }
-async function loadShapes(spatialFilter, signal, maxAllowableOffset = 0) {
+
+async function loadShapes(spatialFilter, signal, maxAllowableOffset = 0, maxFeatures = undefined) {
   return queryAllGeojson(PARCEL_LAYER_URL, {
     where: PARCEL_SHAPE_WHERE,
     ...spatialFilter,
@@ -1570,7 +1568,35 @@ async function loadShapes(spatialFilter, signal, maxAllowableOffset = 0) {
       maxAllowableOffset: String(maxAllowableOffset),
       geometryPrecision: "6",
     }),
-  }, signal, MAX_PARCELS_PER_REQUEST);
+  }, signal, MAX_PARCELS_PER_REQUEST, maxFeatures);
+}
+
+function shapeId(feature) {
+  return feature.properties?.OBJECTID ?? feature.id;
+}
+
+// Web map tile z/x/y with its lng/lat box.
+function parcelTile(z, x, y) {
+  const n = 2 ** z;
+  const longitude = (column) => (column / n) * 360 - 180;
+  const latitude = (row) => (Math.atan(Math.sinh(Math.PI * (1 - (2 * row) / n))) * 180) / Math.PI;
+  const box = { xmin: longitude(x), xmax: longitude(x + 1), ymin: latitude(y + 1), ymax: latitude(y) };
+  return { key: `${z}/${x}/${y}`, z, x, y, box, bounds: L.latLngBounds([box.ymin, box.xmin], [box.ymax, box.xmax]) };
+}
+
+// Returns a function that finds the smallest candidate shape containing a point inside `box`.
+// A 16 x 16 grid over the box limits the shapes tested per point. `candidates` must be sorted smallest first.
+function createShapeLocator(candidates, box) {
+  const size = 16;
+  const column = (x) => Math.min(size - 1, Math.max(0, Math.floor(((x - box.xmin) / (box.xmax - box.xmin)) * size)));
+  const row = (y) => Math.min(size - 1, Math.max(0, Math.floor(((y - box.ymin) / (box.ymax - box.ymin)) * size)));
+  const cells = Array.from({ length: size * size }, () => []);
+  candidates.forEach((candidate) => {
+    for (let r = row(candidate.minY); r <= row(candidate.maxY); r += 1) {
+      for (let c = column(candidate.minX); c <= column(candidate.maxX); c += 1) cells[r * size + c].push(candidate);
+    }
+  });
+  return (point) => cells[row(point[1]) * size + column(point[0])].find((candidate) => candidate.contains(point)) ?? null;
 }
 
 // Accounts at a clicked point, plus the acreage of the parcel shape that holds them (null without one).
@@ -1630,6 +1656,25 @@ async function loadAccountsAtPoint(latlng, geography, signal) {
   return accountsForClick(nearbyShapes, nearby, click);
 }
 
+// Map accounts carry only PARCEL_MAP_FIELDS. Loads every popup field for them by OBJECTID.
+async function loadPopupAccounts(accounts, signal) {
+  const ids = accounts.map((account) => account.OBJECTID);
+  const features = [];
+  for (let start = 0; start < ids.length; start += MAX_PARCELS_PER_REQUEST) {
+    features.push(...await queryAllGeojson(PARCEL_POINTS_LAYER_URL, {
+      objectIds: ids.slice(start, start + MAX_PARCELS_PER_REQUEST).join(","),
+      outFields: PARCEL_OUT_FIELDS,
+      returnGeometry: "true",
+      outSR: "4326",
+    }, signal, MAX_PARCELS_PER_REQUEST));
+  }
+  return features.map((feature) => {
+    const properties = feature.properties || {};
+    if (feature.geometry?.type === "Point") accountPoints.set(properties, feature.geometry.coordinates);
+    return properties;
+  });
+}
+
 function openAccountsPopup(latlng, accounts, shape = null) {
   const popup = L.popup({ className: "parcel-tooltip", maxWidth: 300 })
     .setLatLng(latlng)
@@ -1667,32 +1712,48 @@ function underutilizedStyle(style) {
   return { ...style, ...UNDERUTILIZED_COLORS, weight: 2.5, fillOpacity: 0.58 };
 }
 
-// This is another really cool function
+// Below VECTOR_MIN_ZOOM, parcels are a server-drawn image. At VECTOR_MIN_ZOOM and closer, they load in web map tiles at
+// the map zoom, nearest the center first, and each tile is drawn as soon as it arrives. A tile's account points are
+// matched against every shape that intersects the tile, so a point's shape never depends on other tiles. Tiles one
+// zoom level coarser are reused when zooming in. Tiles well off screen are dropped, and no new tiles load past
+// MAX_VECTOR_FEATURES.
 function createParcelMapLayer(geography) {
   const layer = L.layerGroup();
+  const vectorGroup = L.featureGroup().addTo(layer);
   let refreshTimer = null;
   let refreshRequest = null;
   let parcelClickRequest = null;
   let pendingRefreshResolve = null;
   let imageOverlay = null;
-  let vectorLayer = null;
+  const tiles = new Map(); // "z/x/y" -> loading or loaded tile
+  const queue = []; // tiles waiting to load, nearest the center first
+  const points = new Map(); // account OBJECTID -> { refs: tiles holding it, owner: its shape or orphan marker }
+  const shapes = new Map(); // shape OBJECTID -> drawn shape with at least one account
+  const orphans = new Map(); // "lng,lat" -> marker for accounts outside every shape
+  const nestedAcresByShape = new Map(); // shape OBJECTID -> Map(nested shape OBJECTID -> acres)
+  let tileZoom = VECTOR_MIN_ZOOM;
+  let activeLoads = 0;
+  let truncated = false;
+  let geographyBounds = null;
+  if (geography) {
+    const [minX, minY, maxX, maxY] = pointsBounds(polygonList(geography.geometry).flatMap((polygon) => polygon[0]));
+    geographyBounds = L.latLngBounds([minY, minX], [maxY, maxX]);
+  }
 
   const removeImage = () => {
     if (imageOverlay) layer.removeLayer(imageOverlay);
     imageOverlay = null;
   };
-  const removeVectors = () => {
-    if (vectorLayer) layer.removeLayer(vectorLayer);
-    vectorLayer = null;
-  };
 
-  const shapeStyle = (feature) => parcelStyle(
-    feature.properties.accounts,
-    feature.properties.shape.acres,
-    feature.properties.center,
-  );
-  const orphanStyle = (points) => {
-    const style = parcelStyle(points.map((point) => point.properties || {}), null, points[0].geometry.coordinates);
+  const shapeInfo = (owner) => {
+    const polygonAcres = Number(owner.properties?.POLYACRES) > 0 ? Number(owner.properties.POLYACRES) : null;
+    const nestedAcres = [...(nestedAcresByShape.get(owner.id)?.values() ?? [])].reduce((total, acres) => total + acres, 0);
+    const netAcres = (polygonAcres ?? 0) - nestedAcres;
+    return { acres: polygonAcres && netAcres > 0 ? netAcres : null, polygonAcres, nestedAcres };
+  };
+  const shapeStyle = (owner) => parcelStyle(owner.accounts, shapeInfo(owner).acres, owner.center);
+  const orphanStyle = (owner) => {
+    const style = parcelStyle(owner.accounts, null, owner.coordinates);
     return {
       radius: 5,
       color: style.color,
@@ -1702,11 +1763,270 @@ function createParcelMapLayer(geography) {
       fill: false,
     };
   };
+  const ownerStyle = (owner) => (owner.orphan ? orphanStyle(owner) : shapeStyle(owner));
 
   layer.restyle = () => {
-    if (!vectorLayer) return;
-    vectorLayer.shapes.eachLayer((child) => child.setStyle(shapeStyle(child.feature)));
-    vectorLayer.orphans.forEach((marker) => marker.setStyle(orphanStyle(marker.points)));
+    shapes.forEach((owner) => owner.layer.setStyle(shapeStyle(owner)));
+    orphans.forEach((owner) => owner.layer.setStyle(orphanStyle(owner)));
+  };
+  layer.tileStatus = () => ({ remaining: queue.length + activeLoads, truncated });
+
+  // Opens the popup for the accounts returned by `load`, with a loading marker at the click.
+  const showClickedAccounts = async (latlng, load) => {
+    if (parcelClickRequest) parcelClickRequest.abort();
+    showParcelLoadingMarker(latlng);
+    const request = new AbortController();
+    parcelClickRequest = request;
+    try {
+      const { accounts, shape } = await load(request.signal);
+      if (!accounts.length || parcelClickRequest !== request || !map.hasLayer(layer)) return;
+      openAccountsPopup(latlng, accounts, shape);
+    } catch (error) {
+      if (error.name !== "AbortError") console.warn("Could not load the selected parcel:", error);
+    } finally {
+      if (parcelClickRequest === request) {
+        removeParcelLoadingMarker();
+        parcelClickRequest = null;
+      }
+    }
+  };
+
+  const drawOwner = (owner, feature) => {
+    if (owner.orphan) {
+      const [lng, lat] = owner.coordinates;
+      owner.layer = L.circleMarker([lat, lng], orphanStyle(owner));
+    } else {
+      owner.layer = L.GeoJSON.geometryToLayer(feature, shapeStyle(owner));
+      owner.layer.on({
+        mouseover: () => owner.layer.setStyle({
+          weight: 2.5,
+          fillOpacity: Math.min(0.7, shapeStyle(owner).fillOpacity + 0.23),
+        }),
+        mouseout: () => owner.layer.setStyle(shapeStyle(owner)),
+      });
+    }
+    owner.layer.on("click", (event) => showClickedAccounts(event.latlng, async (signal) => ({
+      accounts: await loadPopupAccounts(owner.accounts, signal),
+      shape: owner.orphan ? null : shapeInfo(owner),
+    })));
+    vectorGroup.addLayer(owner.layer);
+  };
+
+  const addTileData = (tile, tileShapes, tilePoints) => {
+    const changed = new Set();
+    const newPoints = tilePoints.filter((point) => {
+      const entry = points.get(point.properties?.OBJECTID);
+      if (!entry) return true;
+      entry.refs += 1;
+      tile.pointIds.push(point.properties.OBJECTID);
+      return false;
+    });
+    const candidates = shapeCandidates(tileShapes);
+    if (LAND_VALUE_PER_ACRE_ENABLED) {
+      candidates.filter((child) => child.parent).forEach((child) => {
+        const parentId = shapeId(child.parent.shape);
+        const nested = nestedAcresByShape.get(parentId) ?? new Map();
+        nestedAcresByShape.set(parentId, nested);
+        const childId = shapeId(child.shape);
+        if (nested.has(childId)) return;
+        nested.set(childId, Number(child.shape.properties.POLYACRES));
+        if (shapes.has(parentId)) changed.add(shapes.get(parentId));
+      });
+    }
+    const findShape = createShapeLocator(candidates, tile.box);
+    const newShapeFeatures = new Map();
+    newPoints.forEach(({ properties, geometry: { coordinates } }) => {
+      const candidate = findShape(coordinates);
+      let owner;
+      if (candidate) {
+        const id = shapeId(candidate.shape);
+        owner = shapes.get(id);
+        if (!owner) {
+          owner = {
+            id,
+            properties: candidate.shape.properties,
+            area: candidate.area,
+            center: geometryCenter(candidate.shape.geometry),
+            accounts: [],
+            layer: null,
+          };
+          shapes.set(id, owner);
+          newShapeFeatures.set(owner, candidate.shape);
+        }
+      } else {
+        // Accounts that share a location (e.g. condo units) without a containing shape share one marker.
+        const key = coordinates.join(",");
+        owner = orphans.get(key);
+        if (!owner) {
+          owner = { orphan: true, key, coordinates, accounts: [], layer: null };
+          orphans.set(key, owner);
+        }
+      }
+      owner.accounts.push(properties);
+      changed.add(owner);
+      points.set(properties.OBJECTID, { refs: 1, owner });
+      tile.pointIds.push(properties.OBJECTID);
+    });
+    changed.forEach((owner) => {
+      if (owner.layer) owner.layer.setStyle(ownerStyle(owner));
+      else drawOwner(owner, newShapeFeatures.get(owner));
+    });
+    if (newShapeFeatures.size) {
+      // Larger shapes go behind smaller ones so shapes inside them stay visible and clickable.
+      [...shapes.values()].sort((a, b) => a.area - b.area).forEach((owner) => owner.layer.bringToBack());
+    }
+  };
+
+  const removeTile = (tile) => {
+    tiles.delete(tile.key);
+    tile.controller.abort();
+    const changed = new Set();
+    tile.pointIds.forEach((id) => {
+      const entry = points.get(id);
+      if (!entry) return;
+      entry.refs -= 1;
+      if (entry.refs > 0) return;
+      points.delete(id);
+      changed.add(entry.owner);
+    });
+    changed.forEach((owner) => {
+      owner.accounts = owner.accounts.filter((account) => points.has(account.OBJECTID));
+      if (owner.accounts.length) {
+        owner.layer.setStyle(ownerStyle(owner));
+        return;
+      }
+      vectorGroup.removeLayer(owner.layer);
+      if (owner.orphan) orphans.delete(owner.key);
+      else shapes.delete(owner.id);
+    });
+  };
+
+  const clearVectors = () => {
+    queue.length = 0;
+    tiles.forEach((tile) => tile.controller.abort());
+    tiles.clear();
+    points.clear();
+    shapes.clear();
+    orphans.clear();
+    nestedAcresByShape.clear();
+    vectorGroup.clearLayers();
+    truncated = false;
+  };
+
+  const stopTileLoading = () => {
+    queue.length = 0;
+    tiles.forEach((tile) => {
+      if (tile.state === "loading") removeTile(tile);
+    });
+  };
+
+  const ancestor = (tile, levelsUp) => tiles.get(`${tile.z - levelsUp}/${tile.x >> levelsUp}/${tile.y >> levelsUp}`);
+  const hasLoadedAncestor = (tile) => {
+    for (let up = 1; tile.z - up >= VECTOR_MIN_ZOOM; up += 1) {
+      if (ancestor(tile, up)?.state === "loaded") return true;
+    }
+    return false;
+  };
+  // A tile is covered when it, or the tile one zoom level coarser that contains it, is loading or loaded.
+  const isCovered = (tile) => tiles.has(tile.key) || (tile.z > VECTOR_MIN_ZOOM && Boolean(ancestor(tile, 1)));
+
+  const rebuildQueue = () => {
+    const bounds = map.getBounds();
+    const [min, max] = [bounds.getNorthWest(), bounds.getSouthEast()]
+      .map((corner) => map.project(corner, tileZoom).divideBy(256).floor());
+    const center = map.project(map.getCenter(), tileZoom).divideBy(256);
+    const needed = [];
+    for (let x = min.x; x <= max.x; x += 1) {
+      for (let y = min.y; y <= max.y; y += 1) {
+        const tile = parcelTile(tileZoom, x, y);
+        if ((!geographyBounds || geographyBounds.intersects(tile.bounds)) && !isCovered(tile)) needed.push(tile);
+      }
+    }
+    const distance = (tile) => center.distanceTo([tile.x + 0.5, tile.y + 0.5]);
+    needed.sort((a, b) => distance(a) - distance(b));
+    queue.splice(0, queue.length, ...needed);
+  };
+
+  const underBudget = () => points.size + shapes.size < MAX_VECTOR_FEATURES;
+  // At the budget, drops loaded tiles that are off screen, then reused coarser tiles, before giving up.
+  const makeRoom = () => {
+    if (underBudget()) return true;
+    const view = map.getBounds();
+    tiles.forEach((tile) => {
+      if (tile.state === "loaded" && !view.intersects(tile.bounds)) removeTile(tile);
+    });
+    if (underBudget()) return true;
+    let coarseRemoved = false;
+    tiles.forEach((tile) => {
+      if (tile.state === "loaded" && tile.z < tileZoom) {
+        removeTile(tile);
+        coarseRemoved = true;
+      }
+    });
+    if (coarseRemoved) rebuildQueue();
+    return underBudget();
+  };
+
+  const pump = () => {
+    while (activeLoads < VECTOR_TILE_CONCURRENCY && queue.length) {
+      if (!makeRoom()) {
+        truncated = true;
+        queue.length = 0;
+        break;
+      }
+      const tile = queue.shift();
+      if (tile && !isCovered(tile)) loadTile(tile);
+    }
+    updateMapLegend();
+  };
+
+  const loadTile = async (spec) => {
+    const tile = { ...spec, state: "loading", controller: new AbortController(), pointIds: [] };
+    const { signal } = tile.controller;
+    tiles.set(tile.key, tile);
+    activeLoads += 1;
+    try {
+      const { xmin, ymin, xmax, ymax } = tile.box;
+      const filter = {
+        geometry: `${xmin},${ymin},${xmax},${ymax}`,
+        geometryType: "esriGeometryEnvelope",
+        inSR: "4326",
+        spatialRel: "esriSpatialRelIntersects",
+      };
+      // Whole tiles load so matches stay complete; MAX_VECTOR_FEATURES limits how many tiles load.
+      const [tileShapes, tilePoints] = await Promise.all([
+        loadShapes(filter, signal, shapeSimplificationOffset(tile.z, (ymin + ymax) / 2), Infinity),
+        loadAnalysisPoints(geography, filter, signal, PARCEL_MAP_FIELDS, Infinity),
+      ]);
+      if (tiles.get(tile.key) !== tile) return;
+      tile.state = "loaded";
+      addTileData(tile, tileShapes, tilePoints);
+      tiles.forEach((other) => {
+        if (hasLoadedAncestor(other)) removeTile(other);
+      });
+    } catch (error) {
+      if (error.name !== "AbortError") console.warn(`Could not load parcels for map tile ${tile.key}:`, error);
+      if (tiles.get(tile.key) === tile) removeTile(tile);
+    } finally {
+      activeLoads -= 1;
+      pump();
+    }
+  };
+
+  const syncTiles = () => {
+    removeImage();
+    tileZoom = Math.min(Math.max(Math.round(map.getZoom()), VECTOR_MIN_ZOOM), VECTOR_TILE_MAX_ZOOM);
+    const view = map.getBounds();
+    const keep = view.pad(0.5);
+    tiles.forEach((tile) => {
+      const loading = tile.state === "loading";
+      // Tiles more than one level coarser would look jagged; finer tiles still loading are no longer needed.
+      const stale = tile.z < tileZoom - 1 || (loading && tile.z > tileZoom);
+      if (stale || !(loading ? view : keep).intersects(tile.bounds)) removeTile(tile);
+    });
+    truncated = false;
+    rebuildQueue();
+    pump();
   };
 
   const showImage = async (signal) => {
@@ -1723,55 +2043,14 @@ function createParcelMapLayer(geography) {
       URL.revokeObjectURL(imageUrl);
       return;
     }
-    removeVectors();
     removeImage();
+    clearVectors();
+    updateMapLegend();
     imageOverlay = L.imageOverlay(imageUrl, bounds, { opacity: 0.78, interactive: false }).addTo(layer);
     imageOverlay.once("remove", () => URL.revokeObjectURL(imageUrl));
   };
 
-  const showVectors = async (signal) => {
-    const view = viewEnvelopeFilter();
-    const [shapes, points] = await Promise.all([
-      loadShapes(view, signal, shapeSimplificationOffset()),
-      loadAnalysisPoints(geography, view, signal),
-    ]);
-    if (signal.aborted || !map.hasLayer(layer)) return;
-    const { parcels, orphans } = attachPointsToShapes(shapes, points);
-    const shapesLayer = L.geoJSON({ type: "FeatureCollection", features: parcels }, {
-      style: shapeStyle,
-      onEachFeature: (feature, child) => {
-        child.on({
-          click: (event) => openAccountsPopup(event.latlng, feature.properties.accounts, feature.properties.shape),
-          mouseover: () => child.setStyle({
-            weight: 2.5,
-            fillOpacity: Math.min(0.7, shapeStyle(feature).fillOpacity + 0.23),
-          }),
-          mouseout: () => child.setStyle(shapeStyle(feature)),
-        });
-      },
-    });
-    // Accounts that share a location (e.g. condo units) without a containing shape share one marker.
-    const orphansByLocation = new Map();
-    orphans.forEach((point) => {
-      const key = point.geometry.coordinates.join(",");
-      if (!orphansByLocation.has(key)) orphansByLocation.set(key, []);
-      orphansByLocation.get(key).push(point);
-    });
-    const orphanMarkers = [...orphansByLocation.values()].map((points) => {
-      const [lng, lat] = points[0].geometry.coordinates;
-      const marker = L.circleMarker([lat, lng], orphanStyle(points));
-      marker.points = points;
-      marker.on("click", (event) => openAccountsPopup(event.latlng, points.map((point) => point.properties || {})));
-      return marker;
-    });
-    removeImage();
-    removeVectors();
-    vectorLayer = L.featureGroup([shapesLayer, ...orphanMarkers]).addTo(layer);
-    vectorLayer.shapes = shapesLayer;
-    vectorLayer.orphans = orphanMarkers;
-  };
-
-  const handleMapClick = async (event) => {
+  const handleMapClick = (event) => {
     if (map.getZoom() >= VECTOR_MIN_ZOOM) return;
     if (
       geography &&
@@ -1781,23 +2060,7 @@ function createParcelMapLayer(geography) {
       removeParcelLoadingMarker();
       return;
     }
-    if (parcelClickRequest) parcelClickRequest.abort();
-    showParcelLoadingMarker(event.latlng);
-    const request = new AbortController();
-    parcelClickRequest = request;
-
-    try {
-      const { accounts, shape } = await loadAccountsAtPoint(event.latlng, geography, request.signal);
-      if (!accounts.length || parcelClickRequest !== request || !map.hasLayer(layer)) return;
-      openAccountsPopup(event.latlng, accounts, shape);
-    } catch (error) {
-      if (error.name !== "AbortError") console.warn("Could not load the selected parcel:", error);
-    } finally {
-      if (parcelClickRequest === request) {
-        removeParcelLoadingMarker();
-        parcelClickRequest = null;
-      }
-    }
+    showClickedAccounts(event.latlng, (signal) => loadAccountsAtPoint(event.latlng, geography, signal));
   };
 
   layer.refresh = () => new Promise((resolve, reject) => {
@@ -1810,8 +2073,9 @@ function createParcelMapLayer(geography) {
       refreshRequest = request;
       try {
         if (map.getZoom() >= VECTOR_MIN_ZOOM) {
-          await showVectors(request.signal);
+          syncTiles();
         } else {
+          stopTileLoading();
           await showImage(request.signal);
         }
         resolve();
@@ -1844,7 +2108,7 @@ function createParcelMapLayer(geography) {
     map.off("zoomend", layer.refresh);
     map.off("click", handleMapClick);
     removeImage();
-    removeVectors();
+    clearVectors();
   });
   return layer;
 }
